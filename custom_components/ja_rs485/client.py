@@ -34,6 +34,13 @@ MAX_BUFFER_BYTES = 4096
 RESYNC_INTERVAL_S = 300.0
 # Gap between queued queries so each response can finish streaming first.
 QUERY_GAP_S = 2.0
+# On disarm from an entry delay the panel sends "ENTRY n OFF" and only
+# ~15-70 ms later the final "STATE n READY". Publishing between the two
+# would briefly show the section as plain "armed" (and fire armed-state
+# automations), so an update caused only by a delay flag clearing on an
+# armed section is held this long; any following line flushes it with the
+# final state instead.
+DELAY_CLEAR_HOLD_S = 0.3
 
 SECTION_STATES = {
     "READY",
@@ -106,6 +113,9 @@ class JaRs485Client(threading.Thread):
         self._on_event = on_event
         self._pending: list[tuple[float, str]] = []
         self._last_resync = 0.0
+        self._deferred_notify_at: float | None = None
+        self._last_command: str | None = None
+        self._last_command_at = 0.0
         self._recent_lines: deque[str] = deque(maxlen=RECENT_LINES_KEPT)
         self._section_changed: dict[int, str] = {}
         self._serial: serial.Serial | None = None
@@ -212,8 +222,17 @@ class JaRs485Client(threading.Thread):
                 ser.flush()
         except (serial.SerialException, OSError) as err:
             raise ConnectionError(f"Failed to send command to JA-121T: {err}") from err
+        self._last_command = command
+        self._last_command_at = time.monotonic()
         # Deliberately log only the command, never the access code.
         _LOGGER.debug("Sent command: %s", command)
+
+    def _last_command_context(self) -> str:
+        """Human-readable hint about the most recently sent command."""
+        if self._last_command is None:
+            return ""
+        age = time.monotonic() - self._last_command_at
+        return f" (last command sent: {self._last_command}, {age:.2f} s earlier)"
 
     def stop(self) -> None:
         """Stop the reader thread and close the port. Blocking, call from executor."""
@@ -306,8 +325,11 @@ class JaRs485Client(threading.Thread):
         self._last_resync = now
 
     def _process_timers(self) -> None:
-        """Dispatch due queued queries and the periodic resync."""
+        """Dispatch deferred updates, due queued queries and the periodic resync."""
         now = time.monotonic()
+        if self._deferred_notify_at is not None and now >= self._deferred_notify_at:
+            self._deferred_notify_at = None
+            self._notify()
         while self._pending and self._pending[0][0] <= now:
             _, command = self._pending.pop(0)
             try:
@@ -363,26 +385,36 @@ class JaRs485Client(threading.Thread):
         parts = line.split()
         head = parts[0]
         changed = False
+        defer_notify = False
         events: list[dict] = []
 
         if head == "OK":
             _LOGGER.debug("Command confirmed: OK")
             return
         if head.startswith("ERROR"):
+            context = self._last_command_context()
             if "NO_ACCESS" in line:
                 _LOGGER.error(
-                    "JA-121T rejected the command (%s) — check the access code and "
+                    "JA-121T rejected the command (%s)%s — check the access code and "
                     "its permissions for the targeted section/PG output",
                     line,
+                    context,
                 )
             elif "INVALID_VALUE" in line:
                 _LOGGER.warning(
-                    "JA-121T could not execute the command (%s) — e.g. the section "
+                    "JA-121T could not execute the command (%s)%s — e.g. the section "
                     "is not ready or is already in the requested state",
                     line,
+                    context,
                 )
             else:
-                _LOGGER.warning("JA-121T rejected the command: %s", line)
+                _LOGGER.warning(
+                    "JA-121T rejected the command: %s%s — a plain ERROR means a "
+                    "malformed command reached the panel, typically our transmission "
+                    "colliding with a broadcast on the half-duplex RS-485 pair",
+                    line,
+                    context,
+                )
             return
 
         with self._state_lock:
@@ -419,6 +451,7 @@ class JaRs485Client(threading.Thread):
                     self._prf_received = True
             elif head in SECTION_FLAGS and len(parts) >= 3 and parts[-1] in ("ON", "OFF"):
                 active = parts[-1] == "ON"
+                defer_notify = head in DELAY_FLAGS and not active
                 for token in parts[1:-1]:
                     section_id = _to_int(token)
                     if section_id is None:
@@ -432,6 +465,14 @@ class JaRs485Client(threading.Thread):
                     else:
                         flags.discard(head)
                     changed = True
+                    # Hold the publish only for the transient armed window: a
+                    # delay flag clearing on a still-armed, non-alarming
+                    # section (see DELAY_CLEAR_HOLD_S).
+                    if defer_notify and not (
+                        self._sections.get(section_id) in ("ARMED", "ARMED_PART")
+                        and not (flags & ALARM_FLAGS)
+                    ):
+                        defer_notify = False
                     if head in ALARM_FLAGS:
                         events.append(
                             {
@@ -447,7 +488,11 @@ class JaRs485Client(threading.Thread):
         for event in events:
             self._notify_event(event)
         if changed:
-            self._notify()
+            if defer_notify:
+                self._deferred_notify_at = time.monotonic() + DELAY_CLEAR_HOLD_S
+            else:
+                self._deferred_notify_at = None
+                self._notify()
 
     def _notify(self) -> None:
         if self._on_update is None:

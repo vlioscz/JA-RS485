@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.3.4
+
+- **Fixed a 15-70 ms "armed" flash on disarm from an entry delay.** The panel
+  sends `ENTRY n OFF` and only one serial line later the final `STATE n READY`;
+  the state published in between showed the section as plain armed and could
+  fire armed-state automations. An update caused only by a delay flag clearing
+  on a still-armed, non-alarming section is now held briefly (300 ms) and the
+  following state line publishes the final state directly. Alarm transitions
+  (`triggered`) are never held.
+- Rejected-command log lines now include which command was sent last and how
+  long before the ERROR arrived, so collisions on the half-duplex pair and
+  permission problems can be told apart without debug logging.
+
 ## 0.3.3
 
 - Dropped the `pyserial` requirement from the manifest: Home Assistant 2026.11
