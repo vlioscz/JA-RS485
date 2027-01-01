@@ -7,14 +7,14 @@ import re
 
 import voluptuous as vol
 
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP, Platform
 from homeassistant.core import HomeAssistant, ServiceCall, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 
-from .client import JaRs485Client
+from .client import CommandRejectedError, JaRs485Client
 from .const import (
     ATTR_PG_ID,
     ATTR_ZONE_ID,
@@ -105,6 +105,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     @callback
     def _dispatch() -> None:
+        # The dispatcher listeners outlive the platforms during an unload, and
+        # entry.options may already hold new values. An update delivered then
+        # (client.stop() always sends one) would create entities bound to the
+        # stopped client: unavailable for good and blocking their unique IDs.
+        if entry.state is ConfigEntryState.UNLOAD_IN_PROGRESS:
+            return
         async_dispatcher_send(hass, signal_update(entry.entry_id))
 
     def _on_update() -> None:
@@ -170,8 +176,8 @@ def _async_register_services(hass: HomeAssistant) -> None:
 
     async def _async_send(client: JaRs485Client, command: str) -> None:
         try:
-            await hass.async_add_executor_job(client.send_command, command)
-        except ConnectionError as err:
+            await hass.async_add_executor_job(client.execute_command, command)
+        except (CommandRejectedError, ConnectionError) as err:
             raise HomeAssistantError(str(err)) from err
 
     def _require(allowed: bool, action: str) -> None:

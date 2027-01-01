@@ -9,7 +9,7 @@ from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity import Entity
 
-from .client import JaRs485Client
+from .client import CommandRejectedError, JaRs485Client
 from .const import DOMAIN, MANUFACTURER, MODEL, signal_update
 
 
@@ -46,6 +46,6 @@ class JaRs485Entity(Entity):
     async def _async_send_command(self, command: str) -> None:
         """Send a validated command; surface failures to the UI."""
         try:
-            await self.hass.async_add_executor_job(self._client.send_command, command)
-        except ConnectionError as err:
+            await self.hass.async_add_executor_job(self._client.execute_command, command)
+        except (CommandRejectedError, ConnectionError) as err:
             raise HomeAssistantError(str(err)) from err

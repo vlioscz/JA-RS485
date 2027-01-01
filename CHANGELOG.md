@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+- **Commands refused by the panel now show as errors in Home Assistant.** Buttons,
+  switches, arm/disarm and the domain services wait up to 2 s for the panel's
+  reply and fail with its message (e.g. `ERROR: 3 NO_ACCESS`) instead of looking
+  successful. Asking for a state that is already set is not an error.
+- `BLOCKED_ACCESS` has its own log message instead of the misleading collision hint.
+- **Fixed entities stuck `unavailable` after an options change.** The update sent
+  while the integration was unloading could create entities bound to the stopped
+  client; they stayed unavailable until a Home Assistant restart and blocked the
+  working ones ("does not generate unique IDs ... already exists").
+- Fixed an uncaught `TypeError` in the reader thread when the serial port is
+  closed during a read.
+
 ## 0.3.4
 
 - **Fixed a 15-70 ms "armed" flash on disarm from an entry delay.** The panel
