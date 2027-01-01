@@ -42,6 +42,12 @@ QUERY_GAP_S = 2.0
 # final state instead.
 DELAY_CLEAR_HOLD_S = 0.3
 
+# How long a user command waits for the panel's OK/ERROR (seen after ~0.1 s).
+REPLY_TIMEOUT_S = 2.0
+# Replies carry no command id, so a user command is kept this far from the
+# last background query to avoid picking up that query's reply.
+REPLY_GUARD_S = 0.5
+
 SECTION_STATES = {
     "READY",
     "ARMED_PART",
@@ -96,6 +102,10 @@ def _decode_prfstate(hex_str: str) -> set[int] | None:
     return active
 
 
+class CommandRejectedError(Exception):
+    """The panel answered a command with ERROR."""
+
+
 class JaRs485Client(threading.Thread):
     """Reader/writer for the JA-121T with automatic reconnect."""
 
@@ -120,6 +130,10 @@ class JaRs485Client(threading.Thread):
         self._section_changed: dict[int, str] = {}
         self._serial: serial.Serial | None = None
         self._write_lock = threading.Lock()
+        self._execute_lock = threading.Lock()  # one user command at a time
+        self._awaiting_reply = False
+        self._reply: str | None = None
+        self._reply_event = threading.Event()
         self._state_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._connected = False
@@ -220,12 +234,57 @@ class JaRs485Client(threading.Thread):
             with self._write_lock:
                 ser.write(data)
                 ser.flush()
-        except (serial.SerialException, OSError) as err:
+        except (serial.SerialException, OSError, TypeError) as err:
             raise ConnectionError(f"Failed to send command to JA-121T: {err}") from err
         self._last_command = command
         self._last_command_at = time.monotonic()
         # Deliberately log only the command, never the access code.
         _LOGGER.debug("Sent command: %s", command)
+
+    def execute_command(self, command: str) -> None:
+        """Send a user command and wait for the panel's verdict. Blocking.
+
+        Raises CommandRejectedError if the panel refuses the command and
+        ConnectionError if the link is down. A missing reply is not an error:
+        it may have been lost in a collision on the half-duplex pair.
+        """
+        with self._execute_lock:
+            self._awaiting_reply = True  # holds back background queries
+            try:
+                guard = self._last_command_at + REPLY_GUARD_S - time.monotonic()
+                if guard > 0:
+                    time.sleep(guard)
+                self._reply = None
+                self._reply_event.clear()
+                self.send_command(command)
+                if not self._reply_event.wait(REPLY_TIMEOUT_S):
+                    _LOGGER.debug("No reply from JA-121T to: %s", command)
+                    return
+                reply = self._reply
+            finally:
+                self._awaiting_reply = False
+        if reply is None:
+            raise ConnectionError("Connection to JA-121T lost while sending a command")
+        if not reply.startswith("ERROR"):
+            return
+        if "INVALID_VALUE" in reply and self._already_in_target_state(command):
+            return
+        raise CommandRejectedError(f"JA-121T rejected {command} ({reply})")
+
+    def _already_in_target_state(self, command: str) -> bool:
+        """True if the command asks for a state the panel already reports."""
+        verb, target = command.split()
+        number = int(target)
+        if verb in ("PGON", "PGOFF"):
+            return self.get_pg_state(number) is (verb == "PGON")
+        wanted = {"SET": "ARMED", "SETP": "ARMED_PART", "UNSET": "READY"}.get(verb)
+        return wanted is not None and self.get_section_state(number) == wanted
+
+    def _set_reply(self, reply: str | None) -> None:
+        """Hand the panel's reply (None = link lost) to a waiting command."""
+        if self._awaiting_reply and not self._reply_event.is_set():
+            self._reply = reply
+            self._reply_event.set()
 
     def _last_command_context(self) -> str:
         """Human-readable hint about the most recently sent command."""
@@ -295,6 +354,7 @@ class JaRs485Client(threading.Thread):
         self._connected = False
         ser = self._serial
         self._serial = None
+        self._set_reply(None)
         if ser is not None:
             try:
                 ser.close()
@@ -330,7 +390,9 @@ class JaRs485Client(threading.Thread):
         if self._deferred_notify_at is not None and now >= self._deferred_notify_at:
             self._deferred_notify_at = None
             self._notify()
-        while self._pending and self._pending[0][0] <= now:
+        while (
+            self._pending and self._pending[0][0] <= now and not self._awaiting_reply
+        ):
             _, command = self._pending.pop(0)
             try:
                 self.send_command(command)
@@ -357,7 +419,9 @@ class JaRs485Client(threading.Thread):
                     waiting = ser.in_waiting
                     if waiting:
                         data += ser.read(waiting)
-            except (serial.SerialException, OSError):
+            except (serial.SerialException, OSError, TypeError):
+                # TypeError: pyserial's fd becomes None when stop() closes the
+                # port from another thread in the middle of a read.
                 if not self._stop_event.is_set():
                     _LOGGER.warning(
                         "Serial connection to %s lost; reconnecting", self._port
@@ -390,13 +454,22 @@ class JaRs485Client(threading.Thread):
 
         if head == "OK":
             _LOGGER.debug("Command confirmed: OK")
+            self._set_reply(line)
             return
         if head.startswith("ERROR"):
             context = self._last_command_context()
+            self._set_reply(line)
             if "NO_ACCESS" in line:
                 _LOGGER.error(
                     "JA-121T rejected the command (%s)%s — check the access code and "
                     "its permissions for the targeted section/PG output",
+                    line,
+                    context,
+                )
+            elif "BLOCKED_ACCESS" in line:
+                _LOGGER.error(
+                    "JA-121T rejected the command (%s)%s — the panel reports access "
+                    "as blocked; check the access code and the target in F-Link",
                     line,
                     context,
                 )
